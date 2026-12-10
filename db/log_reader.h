@@ -60,6 +60,17 @@ class Reader {
   // Undefined before the first call to ReadRecord.
   uint64_t LastRecordOffset();
 
+  // Returns true if the terminal suffix of the log file was discarded
+  // because it was incomplete or corrupt.  When this returns true,
+  // DroppedTailStart()/DroppedTailEnd() give the absolute byte range
+  // [start, end) of that suffix within the file.  The range is recorded
+  // as the reader encounters the truncated/corrupt terminal physical
+  // record(s); it is not an approximation and does not require scanning
+  // the file again.
+  bool HasDroppedTail() const { return tail_present_; }
+  uint64_t DroppedTailStart() const { return tail_start_; }
+  uint64_t DroppedTailEnd() const { return tail_end_; }
+
  private:
   // Extend record types with the following special values
   enum {
@@ -85,6 +96,11 @@ class Reader {
   void ReportCorruption(uint64_t bytes, const char* reason);
   void ReportDrop(uint64_t bytes, const Status& reason);
 
+  // Records the absolute byte range [start, end) of a terminal log tail
+  // that was abandoned.  Only the first non-empty terminal range is kept;
+  // later empty EOF trailers must not clear it.
+  void RecordDroppedTail(uint64_t start, uint64_t end);
+
   SequentialFile* const file_;
   Reporter* const reporter_;
   bool const checksum_;
@@ -104,6 +120,11 @@ class Reader {
   // particular, a run of kMiddleType and kLastType records can be silently
   // skipped in this mode
   bool resyncing_;
+
+  // Byte range of the discarded terminal tail (see HasDroppedTail()).
+  bool tail_present_;
+  uint64_t tail_start_;
+  uint64_t tail_end_;
 };
 
 }  // namespace log

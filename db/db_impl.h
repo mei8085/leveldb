@@ -49,6 +49,12 @@ class DBImpl : public DB {
   void GetApproximateSizes(const Range* range, int n, uint64_t* sizes) override;
   void CompactRange(const Slice* begin, const Slice* end) override;
 
+  // Summary of the log replay performed by the Recover() call during Open.
+  // Valid for the lifetime of the DBImpl after a successful Open.
+  const RecoverySummary& GetRecoverySummary() const override {
+    return recovery_summary_;
+  }
+
   // Extra methods (for testing) that are not in the public DB interface
 
   // Compact any files in the named level that overlap [*begin,*end]
@@ -124,7 +130,8 @@ class DBImpl : public DB {
   void CompactMemTable() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   Status RecoverLogFile(uint64_t log_number, bool last_log, bool* save_manifest,
-                        VersionEdit* edit, SequenceNumber* max_sequence)
+                        VersionEdit* edit, SequenceNumber* max_sequence,
+                        RecoverySummary* recovery_summary)
       EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   Status WriteLevel0Table(MemTable* mem, VersionEdit* edit, Version* base)
@@ -203,6 +210,11 @@ class DBImpl : public DB {
   Status bg_error_ GUARDED_BY(mutex_);
 
   CompactionStats stats_[config::kNumLevels] GUARDED_BY(mutex_);
+
+  // Report of the log replay performed by the most recent Recover()/Open().
+  // Written while holding mutex_ during Open and then treated as immutable;
+  // exposed through GetRecoverySummary().
+  RecoverySummary recovery_summary_;
 };
 
 // Sanitize db options.  The caller should delete result.info_log if

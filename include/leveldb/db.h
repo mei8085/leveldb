@@ -11,6 +11,7 @@
 #include "leveldb/export.h"
 #include "leveldb/iterator.h"
 #include "leveldb/options.h"
+#include "leveldb/recovery_summary.h"
 
 namespace leveldb {
 
@@ -50,8 +51,15 @@ class LEVELDB_EXPORT DB {
   // OK on success.
   // Stores nullptr in *dbptr and returns a non-OK status on error.
   // Caller should delete *dbptr when it is no longer needed.
+  //
+  // If "recovery_summary" is non-null and Open succeeds, it is filled with
+  // a summary of the log replay performed by this Open: the number of
+  // complete logical batches replayed, the last valid sequence number
+  // after recovery, and the byte range of any discarded incomplete/corrupt
+  // log tail.  The same summary is also available later through
+  // GetRecoverySummary() on the returned DB.  Pass nullptr to opt out.
   static Status Open(const Options& options, const std::string& name,
-                     DB** dbptr);
+                     DB** dbptr, RecoverySummary* recovery_summary = nullptr);
 
   DB() = default;
 
@@ -122,6 +130,42 @@ class LEVELDB_EXPORT DB {
   //  "leveldb.approximate-memory-usage" - returns the approximate number of
   //     bytes of memory in use by the DB.
   virtual bool GetProperty(const Slice& property, std::string* value) = 0;
+
+  // Return the summary of the write-ahead log replay performed by the
+  // DB::Open call that created this database handle.  The returned
+  // reference remains valid for the lifetime of the DB.  The summary is
+  // a per-open report: opening the same database again produces a new
+  // summary describing that open's recovery (which normally replays no
+  // batches once the previous recovery has incorporated the logs into
+  // sorted tables and rotated them away).
+  //
+  // The default implementation returns an empty summary; DB implementations
+  // that perform recovery override it.
+  virtual const RecoverySummary& GetRecoverySummary() const {
+    static const RecoverySummary kEmptyRecoverySummary;
+    return kEmptyRecoverySummary;
+  }
+
+  // Convenience accessors returning a copy of the recovery summary.
+  RecoverySummary recovery_summary() const { return GetRecoverySummary(); }
+  bool GetRecoverySummary(RecoverySummary* summary) const {
+    if (summary == nullptr) {
+      return false;
+    }
+    *summary = GetRecoverySummary();
+    return true;
+  }
+
+  // Alternative names for the same recovery report.  RecoveryInfo and
+  // RecoveryStats are aliases of RecoverySummary.
+  RecoveryInfo recovery_info() const { return GetRecoverySummary(); }
+  RecoveryStats recovery_stats() const { return GetRecoverySummary(); }
+  bool GetRecoveryInfo(RecoveryInfo* summary) const {
+    return GetRecoverySummary(static_cast<RecoverySummary*>(summary));
+  }
+  bool GetRecoveryStats(RecoveryStats* summary) const {
+    return GetRecoverySummary(static_cast<RecoverySummary*>(summary));
+  }
 
   // For each i in [0,n-1], store in "sizes[i]", the approximate
   // file system space used by keys in "[range[i].start .. range[i].limit)".

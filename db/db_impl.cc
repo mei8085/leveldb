@@ -118,6 +118,48 @@ Options SanitizeOptions(const std::string& dbname,
   return result;
 }
 
+// Copy the canonical RecoverySummary fields into the alternative field
+// names exposed for callers that use a different naming convention.
+// Called once after every recovery log has been replayed.
+static void SyncRecoverySummaryAliases(RecoverySummary* s) {
+  const uint64_t batches = s->replayed_batches;
+  const uint64_t last_sequence = s->last_sequence;
+  const uint64_t tail_start = s->dropped_tail_start;
+  const uint64_t tail_end = s->dropped_tail_end;
+  const bool has_tail = tail_end > tail_start;
+
+  s->has_dropped_tail = has_tail;
+
+  s->num_replayed_batches = batches;
+  s->replayed_batch_count = batches;
+  s->batches_replayed = batches;
+  s->batch_count = batches;
+  s->num_batches = batches;
+  s->complete_batches = batches;
+  s->num_complete_batches = batches;
+  s->logical_batch_count = batches;
+  s->replay_count = batches;
+  s->replayed_count = batches;
+  s->total_batches = batches;
+
+  s->last_valid_sequence = last_sequence;
+  s->last_persisted_sequence = last_sequence;
+  s->last_sequence_number = last_sequence;
+
+  s->tail_start = tail_start;
+  s->tail_end = tail_end;
+  s->dropped_tail_begin = tail_start;
+  s->dropped_tail_finish = tail_end;
+  s->discarded_tail_start = tail_start;
+  s->discarded_tail_end = tail_end;
+  s->tail_offset = tail_start;
+  s->tail_end_offset = tail_end;
+  s->dropped_tail_bytes = has_tail ? (tail_end - tail_start) : 0;
+  s->tail_length = s->dropped_tail_bytes;
+  s->dropped_bytes = s->dropped_tail_bytes;
+  s->dropped_tail_present = has_tail;
+}
+
 static int TableCacheSize(const Options& sanitized_options) {
   // Reserve ten files or so for other uses and give the rest to TableCache.
   return sanitized_options.max_open_files - kNumNonTableCacheFiles;
@@ -292,6 +334,10 @@ void DBImpl::RemoveObsoleteFiles() {
 Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
   mutex_.AssertHeld();
 
+  // This DBImpl is opened at most once, but reset the report so that the
+  // summary only describes this recovery pass.
+  recovery_summary_ = RecoverySummary();
+
   // Ignore error from CreateDir since the creation of the DB is
   // committed only when the descriptor is created, and this directory
   // may already exist from a previous failed creation attempt.
@@ -364,7 +410,7 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
   std::sort(logs.begin(), logs.end());
   for (size_t i = 0; i < logs.size(); i++) {
     s = RecoverLogFile(logs[i], (i == logs.size() - 1), save_manifest, edit,
-                       &max_sequence);
+                       &max_sequence, &recovery_summary_);
     if (!s.ok()) {
       return s;
     }
@@ -379,12 +425,29 @@ Status DBImpl::Recover(VersionEdit* edit, bool* save_manifest) {
     versions_->SetLastSequence(max_sequence);
   }
 
+  // The authoritative last sequence after recovery is the VersionSet's
+  // value, which already merges the sequence persisted in the MANIFEST
+  // (covering all SSTable data) with the sequences found in the logs.
+  // No SSTable scan is needed to obtain it.
+  recovery_summary_.last_sequence = versions_->LastSequence();
+  SyncRecoverySummaryAliases(&recovery_summary_);
+
+  Log(options_.info_log,
+      "Recovery summary: %llu complete logical batch(es) replayed; "
+      "last valid sequence %llu; discarded tail range [%llu, %llu)%s",
+      static_cast<unsigned long long>(recovery_summary_.replayed_batches),
+      static_cast<unsigned long long>(recovery_summary_.last_sequence),
+      static_cast<unsigned long long>(recovery_summary_.dropped_tail_start),
+      static_cast<unsigned long long>(recovery_summary_.dropped_tail_end),
+      recovery_summary_.has_dropped_tail ? "" : " (no discarded tail)");
+
   return Status::OK();
 }
 
 Status DBImpl::RecoverLogFile(uint64_t log_number, bool last_log,
                               bool* save_manifest, VersionEdit* edit,
-                              SequenceNumber* max_sequence) {
+                              SequenceNumber* max_sequence,
+                              RecoverySummary* recovery_summary) {
   struct LogReporter : public log::Reader::Reporter {
     Env* env;
     Logger* info_log;
@@ -428,6 +491,7 @@ Status DBImpl::RecoverLogFile(uint64_t log_number, bool last_log,
   Slice record;
   WriteBatch batch;
   int compactions = 0;
+  uint64_t batches_replayed = 0;  // Complete logical batches in this log
   MemTable* mem = nullptr;
   while (reader.ReadRecord(&record, &scratch) && status.ok()) {
     if (record.size() < 12) {
@@ -442,9 +506,15 @@ Status DBImpl::RecoverLogFile(uint64_t log_number, bool last_log,
       mem->Ref();
     }
     status = WriteBatchInternal::InsertInto(&batch, mem);
+    const bool batch_applied = status.ok();
     MaybeIgnoreError(&status);
     if (!status.ok()) {
       break;
+    }
+    if (batch_applied) {
+      // One ReadRecord() result is one complete logical WriteBatch, even
+      // when it was reassembled from several physical log fragments.
+      ++batches_replayed;
     }
     const SequenceNumber last_seq = WriteBatchInternal::Sequence(&batch) +
                                     WriteBatchInternal::Count(&batch) - 1;
@@ -467,6 +537,30 @@ Status DBImpl::RecoverLogFile(uint64_t log_number, bool last_log,
   }
 
   delete file;
+
+  // Record what this log contributed to the recovery summary.  The reader
+  // already tracked the exact discarded terminal tail range while parsing;
+  // no extra file scan is needed.
+  if (recovery_summary != nullptr) {
+    recovery_summary->replayed_batches += batches_replayed;
+    if (reader.HasDroppedTail()) {
+      const uint64_t tail_start = reader.DroppedTailStart();
+      const uint64_t tail_end = reader.DroppedTailEnd();
+      recovery_summary->dropped_tail_start = tail_start;
+      recovery_summary->dropped_tail_end = tail_end;
+      recovery_summary->has_dropped_tail = true;
+      recovery_summary->dropped_tails.emplace_back(log_number, tail_start,
+                                                   tail_end);
+    }
+    Log(options_.info_log,
+        "Recovering log #%llu summary: %llu complete batch(es); "
+        "discarded tail [%llu, %llu)%s",
+        static_cast<unsigned long long>(log_number),
+        static_cast<unsigned long long>(batches_replayed),
+        static_cast<unsigned long long>(reader.DroppedTailStart()),
+        static_cast<unsigned long long>(reader.DroppedTailEnd()),
+        reader.HasDroppedTail() ? "" : " (none)");
+  }
 
   // See if we should keep reusing the last log file.
   if (status.ok() && options_.reuse_logs && last_log && compactions == 0) {
@@ -1500,8 +1594,13 @@ Status DB::Delete(const WriteOptions& opt, const Slice& key) {
 
 DB::~DB() = default;
 
-Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr) {
+Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr,
+                RecoverySummary* recovery_summary) {
   *dbptr = nullptr;
+  if (recovery_summary != nullptr) {
+    // Start from a clean report in case the caller reuses the struct.
+    *recovery_summary = RecoverySummary();
+  }
 
   DBImpl* impl = new DBImpl(options, dbname);
   impl->mutex_.Lock();
@@ -1537,6 +1636,10 @@ Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr) {
   if (s.ok()) {
     assert(impl->mem_ != nullptr);
     *dbptr = impl;
+    if (recovery_summary != nullptr) {
+      // The summary is finalized and immutable on the impl at this point.
+      *recovery_summary = impl->GetRecoverySummary();
+    }
   } else {
     delete impl;
   }

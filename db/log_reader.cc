@@ -26,7 +26,10 @@ Reader::Reader(SequentialFile* file, Reporter* reporter, bool checksum,
       last_record_offset_(0),
       end_of_buffer_offset_(0),
       initial_offset_(initial_offset),
-      resyncing_(initial_offset > 0) {}
+      resyncing_(initial_offset > 0),
+      tail_present_(false),
+      tail_start_(0),
+      tail_end_(0) {}
 
 Reader::~Reader() { delete[] backing_store_; }
 
@@ -186,6 +189,17 @@ void Reader::ReportDrop(uint64_t bytes, const Status& reason) {
   }
 }
 
+void Reader::RecordDroppedTail(uint64_t start, uint64_t end) {
+  // The terminal abandonment is reported exactly once for the suffix that
+  // caused recovery to stop.  A subsequent empty EOF trailer (e.g. after a
+  // corrupt final block was dropped) must not overwrite the real range.
+  if (end > start && !tail_present_) {
+    tail_present_ = true;
+    tail_start_ = start;
+    tail_end_ = end;
+  }
+}
+
 unsigned int Reader::ReadPhysicalRecord(Slice* result) {
   while (true) {
     if (buffer_.size() < kHeaderSize) {
@@ -208,6 +222,12 @@ unsigned int Reader::ReadPhysicalRecord(Slice* result) {
         // end of the file, which can be caused by the writer crashing in the
         // middle of writing the header. Instead of considering this an error,
         // just report EOF.
+        if (!buffer_.empty()) {
+          // The remaining bytes are the incomplete header (and any bytes
+          // after the last fully consumed physical record).
+          RecordDroppedTail(end_of_buffer_offset_ - buffer_.size(),
+                            end_of_buffer_offset_);
+        }
         buffer_.clear();
         return kEof;
       }
@@ -221,14 +241,21 @@ unsigned int Reader::ReadPhysicalRecord(Slice* result) {
     const uint32_t length = a | (b << 8);
     if (kHeaderSize + length > buffer_.size()) {
       size_t drop_size = buffer_.size();
+      const uint64_t drop_begin = end_of_buffer_offset_ - drop_size;
+      const uint64_t drop_end = end_of_buffer_offset_;
       buffer_.clear();
       if (!eof_) {
         ReportCorruption(drop_size, "bad record length");
         return kBadRecord;
       }
-      // If the end of the file has been reached without reading |length| bytes
-      // of payload, assume the writer died in the middle of writing the record.
-      // Don't report a corruption.
+      // The end of the file was reached without reading the declared
+      // payload: the writer died in the middle of appending this physical
+      // record.  Treat the whole partial record (header plus partial
+      // payload) as the discarded tail.
+      RecordDroppedTail(drop_begin, drop_end);
+      // If the end of the file has been reached without reading |length|
+      // bytes of payload, assume the writer died in the middle of writing
+      // the record. Don't report a corruption.
       return kEof;
     }
 
@@ -250,7 +277,14 @@ unsigned int Reader::ReadPhysicalRecord(Slice* result) {
         // fragment of a real log record that just happens to look
         // like a valid log record.
         size_t drop_size = buffer_.size();
+        const uint64_t drop_begin = end_of_buffer_offset_ - drop_size;
+        const uint64_t drop_end = end_of_buffer_offset_;
         buffer_.clear();
+        if (eof_) {
+          // The corrupt region is in the final (short) block and reaches
+          // the end of the file; it is the discarded log tail.
+          RecordDroppedTail(drop_begin, drop_end);
+        }
         ReportCorruption(drop_size, "checksum mismatch");
         return kBadRecord;
       }
