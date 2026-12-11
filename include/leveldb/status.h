@@ -53,6 +53,10 @@ class LEVELDB_EXPORT Status {
     return Status(kIOError, msg, msg2);
   }
 
+  static Status Aborted(const Slice& msg, const Slice& msg2 = Slice()) {
+    return Status(kAborted, msg, msg2);
+  }
+
   // Returns true iff the status indicates success.
   bool ok() const { return (state_ == nullptr); }
 
@@ -64,6 +68,10 @@ class LEVELDB_EXPORT Status {
 
   // Returns true iff the status indicates an IOError.
   bool IsIOError() const { return code() == kIOError; }
+
+  // Returns true iff the operation was aborted, e.g. by a cancellation
+  // request.  Aborted is not treated as a background error.
+  bool IsAborted() const { return code() == kAborted; }
 
   // Returns true iff the status indicates a NotSupportedError.
   bool IsNotSupportedError() const { return code() == kNotSupported; }
@@ -82,7 +90,8 @@ class LEVELDB_EXPORT Status {
     kCorruption = 2,
     kNotSupported = 3,
     kInvalidArgument = 4,
-    kIOError = 5
+    kIOError = 5,
+    kAborted = 6
   };
 
   Code code() const {

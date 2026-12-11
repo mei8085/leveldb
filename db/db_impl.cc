@@ -39,6 +39,11 @@ namespace leveldb {
 
 const int kNumNonTableCacheFiles = 10;
 
+// Maximum time a cancel-aware manual compaction wait blocks before re-checking
+// the cancellation flag.  This bounds cancellation latency for requests that
+// are queued behind other background work without relying on a signal.
+const int kCancelPollWaitMillis = 10;
+
 // Information kept for every waiting writer
 struct DBImpl::Writer {
   explicit Writer(port::Mutex* mu)
@@ -66,7 +71,8 @@ struct DBImpl::CompactionState {
         smallest_snapshot(0),
         outfile(nullptr),
         builder(nullptr),
-        total_bytes(0) {}
+        total_bytes(0),
+        cancel(nullptr) {}
 
   Compaction* const compaction;
 
@@ -83,6 +89,11 @@ struct DBImpl::CompactionState {
   TableBuilder* builder;
 
   uint64_t total_bytes;
+
+  // Optional cancellation flag for a cancelable manual compaction.  The
+  // pointer is owned by the caller of CompactRangeCancelable and remains
+  // valid until the compaction call returns.  Null for ordinary compactions.
+  std::atomic<bool>* cancel;
 };
 
 // Fix user-supplied options to be reasonable
@@ -596,8 +607,114 @@ void DBImpl::CompactRange(const Slice* begin, const Slice* end) {
   }
 }
 
+CompactRangeResult DBImpl::CompactRangeCancelable(
+    const Slice* begin, const Slice* end, std::atomic<bool>* cancel) {
+  // Cancellation before any work: the request never even reaches the queue.
+  if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+    return kCompactRangeCancelledQueued;
+  }
+
+  // Flush the memtable first so the requested range covers buffered writes.
+  // This flush is not cancelable; it is a single short-lived compaction.
+  Status flush_status = TEST_CompactMemTable();
+  if (!flush_status.ok()) {
+    return kCompactRangeFailed;
+  }
+
+  // Compute the levels that overlap the range after the flush, so the freshly
+  // written memtable output is included in the level loop.
+  int max_level_with_files = 1;
+  {
+    MutexLock l(&mutex_);
+    Version* base = versions_->current();
+    for (int level = 1; level < config::kNumLevels; level++) {
+      if (base->OverlapInLevel(level, begin, end)) {
+        max_level_with_files = level;
+      }
+    }
+  }
+
+  bool any_execution_started = false;
+  for (int level = 0; level < max_level_with_files; level++) {
+    // Once cancellation has taken effect, do not start any further level /
+    // range chunk.
+    if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+      return any_execution_started ? kCompactRangeCancelledRunning
+                                   : kCompactRangeCancelledQueued;
+    }
+
+    bool level_execution_started = false;
+    CompactRangeResult level_result =
+        CompactRangeLevel(level, begin, end, cancel, &level_execution_started);
+    if (level_execution_started) {
+      any_execution_started = true;
+    }
+
+    switch (level_result) {
+      case kCompactRangeCompleted:
+        // Continue with the next level.
+        break;
+      case kCompactRangeCancelledRunning:
+        return kCompactRangeCancelledRunning;
+      case kCompactRangeCancelledQueued:
+        // An earlier level may already have run and committed; from the
+        // caller's perspective the operation was aborted mid-execution.
+        return any_execution_started ? kCompactRangeCancelledRunning
+                                     : kCompactRangeCancelledQueued;
+      case kCompactRangeFailed:
+      default:
+        return kCompactRangeFailed;
+    }
+  }
+  return kCompactRangeCompleted;
+}
+
 void DBImpl::TEST_CompactRange(int level, const Slice* begin,
                                const Slice* end) {
+  // The legacy interface is the cancellation-free specialization of the
+  // shared level loop.
+  CompactRangeLevel(level, begin, end, nullptr, nullptr);
+}
+
+CompactRangeResult DBImpl::TEST_CompactRangeCancelableLevel(
+    int level, const Slice* begin, const Slice* end,
+    std::atomic<bool>* cancel) {
+  return CompactRangeLevel(level, begin, end, cancel, nullptr);
+}
+
+bool DBImpl::TEST_IsManualCompactionQueued() {
+  MutexLock l(&mutex_);
+  return manual_compaction_ != nullptr && !manual_compaction_->bg_started;
+}
+
+bool DBImpl::TEST_IsManualCompactionRunning() {
+  MutexLock l(&mutex_);
+  return manual_compaction_ != nullptr && manual_compaction_->bg_started;
+}
+
+int DBImpl::TEST_NumLiveTableFiles() {
+  MutexLock l(&mutex_);
+  int total = 0;
+  for (int level = 0; level < config::kNumLevels; ++level) {
+    total += versions_->NumLevelFiles(level);
+  }
+  return total;
+}
+
+int DBImpl::TEST_NumLevelFiles(int level) {
+  MutexLock l(&mutex_);
+  return versions_->NumLevelFiles(level);
+}
+
+bool DBImpl::TEST_BackgroundScheduled() {
+  MutexLock l(&mutex_);
+  return background_compaction_scheduled_;
+}
+
+CompactRangeResult DBImpl::CompactRangeLevel(int level, const Slice* begin,
+                                            const Slice* end,
+                                            std::atomic<bool>* cancel,
+                                            bool* execution_started) {
   assert(level >= 0);
   assert(level + 1 < config::kNumLevels);
 
@@ -606,6 +723,10 @@ void DBImpl::TEST_CompactRange(int level, const Slice* begin,
   ManualCompaction manual;
   manual.level = level;
   manual.done = false;
+  manual.cancel = cancel;
+  manual.bg_started = false;
+  manual.ever_started = false;
+  manual.cancel_aborted = false;
   if (begin == nullptr) {
     manual.begin = nullptr;
   } else {
@@ -619,14 +740,57 @@ void DBImpl::TEST_CompactRange(int level, const Slice* begin,
     manual.end = &end_storage;
   }
 
+  CompactRangeResult result = kCompactRangeCompleted;
+
   MutexLock l(&mutex_);
   while (!manual.done && !shutting_down_.load(std::memory_order_acquire) &&
          bg_error_.ok()) {
+    if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+      // Cancellation was requested.  Classify the outcome according to how
+      // far this request progressed.
+      if (manual.cancel_aborted || manual.ever_started ||
+          (manual_compaction_ == &manual && manual.bg_started)) {
+        // A background chunk for this request is running or has already run.
+        // Wait until the background thread has fully finished with `manual`
+        // (the in-flight chunk observes the flag and aborts).
+        while (background_compaction_scheduled_) {
+          background_work_finished_signal_.Wait();
+        }
+        if (manual_compaction_ == &manual) {
+          manual_compaction_ = nullptr;
+        }
+        result = kCompactRangeCancelledRunning;
+      } else if (manual_compaction_ == &manual) {
+        // The request occupies the manual slot but the background thread has
+        // not started processing it: withdraw the queued request.
+        manual_compaction_ = nullptr;
+        result = kCompactRangeCancelledQueued;
+      } else {
+        // This request was never published in the manual slot (it was waiting
+        // behind another compaction): there is no queued work of ours to
+        // withdraw inside the DB.
+        result = kCompactRangeCancelledQueued;
+      }
+      if (execution_started != nullptr) {
+        *execution_started = manual.ever_started;
+      }
+      return result;
+    }
+
     if (manual_compaction_ == nullptr) {  // Idle
+      manual.bg_started = false;
+      manual.cancel_aborted = false;
       manual_compaction_ = &manual;
       MaybeScheduleCompaction();
     } else {  // Running either my compaction or another compaction.
-      background_work_finished_signal_.Wait();
+      if (cancel != nullptr) {
+        // A cancellation flag may be set from another thread without any
+        // background signal, so wake periodically to observe it.
+        background_work_finished_signal_.WaitForMillis(
+            kCancelPollWaitMillis);
+      } else {
+        background_work_finished_signal_.Wait();
+      }
     }
   }
   // Finish current background compaction in the case where
@@ -638,6 +802,20 @@ void DBImpl::TEST_CompactRange(int level, const Slice* begin,
     // Cancel my manual compaction since we aborted early for some reason.
     manual_compaction_ = nullptr;
   }
+
+  if (manual.cancel_aborted) {
+    result = kCompactRangeCancelledRunning;
+  } else if (!manual.done) {
+    // The loop exited because the DB is shutting down or a background error
+    // was recorded.
+    result = kCompactRangeFailed;
+  } else {
+    result = kCompactRangeCompleted;
+  }
+  if (execution_started != nullptr) {
+    *execution_started = manual.ever_started;
+  }
+  return result;
 }
 
 Status DBImpl::TEST_CompactMemTable() {
@@ -718,6 +896,8 @@ void DBImpl::BackgroundCompaction() {
   InternalKey manual_end;
   if (is_manual) {
     ManualCompaction* m = manual_compaction_;
+    m->bg_started = true;
+    m->ever_started = true;
     c = versions_->CompactRange(m->level, m->begin, m->end);
     m->done = (c == nullptr);
     if (c != nullptr) {
@@ -753,8 +933,23 @@ void DBImpl::BackgroundCompaction() {
         status.ToString().c_str(), versions_->LevelSummary(&tmp));
   } else {
     CompactionState* compact = new CompactionState(c);
+    if (is_manual && manual_compaction_ != nullptr) {
+      compact->cancel = manual_compaction_->cancel;
+    }
     status = DoCompactionWork(compact);
-    if (!status.ok()) {
+    if (status.IsAborted()) {
+      // Cancellation of a cancelable manual compaction.  This is an expected
+      // outcome rather than a background failure: bg_error_ stays clear so
+      // later compactions (and the reopened database) are unaffected.
+      if (is_manual && manual_compaction_ != nullptr &&
+          manual_compaction_->cancel != nullptr) {
+        manual_compaction_->cancel_aborted = true;
+      }
+      Log(options_.info_log, "Manual compaction at level-%d aborted by cancel",
+          is_manual && manual_compaction_ != nullptr
+              ? manual_compaction_->level
+              : -1);
+    } else if (!status.ok()) {
       RecordBackgroundError(status);
     }
     CleanupCompaction(compact);
@@ -765,6 +960,9 @@ void DBImpl::BackgroundCompaction() {
 
   if (status.ok()) {
     // Done
+  } else if (status.IsAborted()) {
+    // Cancellation was handled while running the compaction; the caller is
+    // notified through the ManualCompaction state.
   } else if (shutting_down_.load(std::memory_order_acquire)) {
     // Ignore compaction errors found during shutting down
   } else {
@@ -924,7 +1122,9 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   std::string current_user_key;
   bool has_current_user_key = false;
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
-  while (input->Valid() && !shutting_down_.load(std::memory_order_acquire)) {
+  while (input->Valid() && !shutting_down_.load(std::memory_order_acquire) &&
+         (compact->cancel == nullptr ||
+          !compact->cancel->load(std::memory_order_acquire))) {
     // Prioritize immutable compaction work
     if (has_imm_.load(std::memory_order_relaxed)) {
       const uint64_t imm_start = env_->NowMicros();
@@ -1022,6 +1222,13 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   if (status.ok() && shutting_down_.load(std::memory_order_acquire)) {
     status = Status::IOError("Deleting DB during compaction");
   }
+  // Cancellation checkpoint: if the flag is set, do not finalize or publish
+  // the current output.  The open builder is abandoned by CleanupCompaction()
+  // and every unpublished output file is removed by RemoveObsoleteFiles().
+  if (status.ok() && compact->cancel != nullptr &&
+      compact->cancel->load(std::memory_order_acquire)) {
+    status = Status::Aborted("Manual range compaction cancelled");
+  }
   if (status.ok() && compact->builder != nullptr) {
     status = FinishCompactionOutputFile(compact, input);
   }
@@ -1045,10 +1252,16 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   mutex_.Lock();
   stats_[compact->compaction->level() + 1].Add(stats);
 
+  // Final cancellation checkpoint under the mutex: never publish a compaction
+  // whose cancellation was requested before the atomic version install.
+  if (status.ok() && compact->cancel != nullptr &&
+      compact->cancel->load(std::memory_order_acquire)) {
+    status = Status::Aborted("Manual range compaction cancelled");
+  }
   if (status.ok()) {
     status = InstallCompactionResults(compact);
   }
-  if (!status.ok()) {
+  if (!status.ok() && !status.IsAborted()) {
     RecordBackgroundError(status);
   }
   VersionSet::LevelSummaryStorage tmp;

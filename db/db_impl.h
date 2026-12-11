@@ -49,10 +49,37 @@ class DBImpl : public DB {
   void GetApproximateSizes(const Range* range, int n, uint64_t* sizes) override;
   void CompactRange(const Slice* begin, const Slice* end) override;
 
+  // Cancellable range compaction.  `cancel` may be nullptr (equivalent to
+  // CompactRange).  See leveldb/db.h for the result classification.
+  CompactRangeResult CompactRangeCancelable(
+      const Slice* begin, const Slice* end,
+      std::atomic<bool>* cancel) override;
+
   // Extra methods (for testing) that are not in the public DB interface
 
   // Compact any files in the named level that overlap [*begin,*end]
   void TEST_CompactRange(int level, const Slice* begin, const Slice* end);
+
+  // Test-only: run the cancelable manual compaction loop for a single level
+  // directly (without the memtable flush / outer level loop of the public
+  // CompactRangeCancelable entry point).
+  CompactRangeResult TEST_CompactRangeCancelableLevel(
+      int level, const Slice* begin, const Slice* end,
+      std::atomic<bool>* cancel);
+
+  // Test-only observability for the cancellable compaction state machine.
+  // Returns true if a manual range compaction is registered in the manual
+  // slot but the background thread has not started processing it yet.
+  bool TEST_IsManualCompactionQueued();
+  // Returns true if the background thread is currently executing a manual
+  // range compaction chunk.
+  bool TEST_IsManualCompactionRunning();
+  // Total number of live table files referenced by the current version.
+  int TEST_NumLiveTableFiles();
+  // Number of live table files at the given level.
+  int TEST_NumLevelFiles(int level);
+  // True while a background compaction/flush is scheduled or running.
+  bool TEST_BackgroundScheduled();
 
   // Force current memtable contents to be compacted.
   Status TEST_CompactMemTable();
@@ -83,6 +110,22 @@ class DBImpl : public DB {
     const InternalKey* begin;  // null means beginning of key range
     const InternalKey* end;    // null means end of key range
     InternalKey tmp_storage;   // Used to keep track of compaction progress
+
+    // Optional cancellation flag owned by the caller of a cancelable
+    // CompactRange.  Nullptr for the legacy non-cancelable interface.
+    std::atomic<bool>* cancel = nullptr;
+
+    // The background thread has picked up this manual compaction and started
+    // processing its current chunk.  Guarded by mutex_.
+    bool bg_started = false;
+
+    // At least one chunk for this request has ever been executed by the
+    // background thread.  Guarded by mutex_.
+    bool ever_started = false;
+
+    // A running chunk aborted because the cancellation flag was observed.
+    // Guarded by mutex_.
+    bool cancel_aborted = false;
   };
 
   // Per level compaction stats.  stats_[level] stores the stats for
@@ -141,6 +184,15 @@ class DBImpl : public DB {
   static void BGWork(void* db);
   void BackgroundCall();
   void BackgroundCompaction() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // Manual compaction loop for one level, shared by the legacy
+  // TEST_CompactRange path (cancel == nullptr) and CompactRangeCancelable.
+  // Returns the outcome for this level.  If execution_started is non-null it
+  // is set to true when at least one background chunk for the request ran.
+  CompactRangeResult CompactRangeLevel(int level, const Slice* begin,
+                                       const Slice* end,
+                                       std::atomic<bool>* cancel,
+                                       bool* execution_started);
   void CleanupCompaction(CompactionState* compact)
       EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   Status DoCompactionWork(CompactionState* compact)

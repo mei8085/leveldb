@@ -34,6 +34,7 @@
 #endif  // HAVE_ZSTD
 
 #include <cassert>
+#include <chrono>  // NOLINT
 #include <condition_variable>  // NOLINT
 #include <cstddef>
 #include <cstdint>
@@ -79,6 +80,19 @@ class CondVar {
     cv_.wait(lock);
     lock.release();
   }
+
+  // Like Wait(), but returns after at most `milliseconds` even if no signal
+  // was delivered.  Returns true if the wait ended because of a notification,
+  // false if it timed out.  The caller must hold the Mutex associated with
+  // this CondVar (the mutex is re-acquired before returning, as with Wait()).
+  bool WaitForMillis(int milliseconds) {
+    std::unique_lock<std::mutex> lock(mu_->mu_, std::adopt_lock);
+    const std::cv_status status =
+        cv_.wait_for(lock, std::chrono::milliseconds(milliseconds));
+    lock.release();
+    return status == std::cv_status::no_timeout;
+  }
+
   void Signal() { cv_.notify_one(); }
   void SignalAll() { cv_.notify_all(); }
 

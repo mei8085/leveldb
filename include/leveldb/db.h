@@ -5,6 +5,7 @@
 #ifndef STORAGE_LEVELDB_INCLUDE_DB_H_
 #define STORAGE_LEVELDB_INCLUDE_DB_H_
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 
@@ -38,6 +39,68 @@ struct LEVELDB_EXPORT Range {
 
   Slice start;  // Included in the range
   Slice limit;  // Not included in the range
+};
+
+// Outcome of a cancellable manual range compaction requested through
+// DB::CompactRangeCancelable() (or DB::CancelCompactRange()).
+enum CompactRangeResult {
+  // The whole requested range was compacted: every level overlapping the
+  // range was processed and the call returned normally.
+  kCompactRangeCompleted = 0,
+
+  // Cancellation took effect before any compaction work for this request
+  // started.  The request was withdrawn while it was still queued (either
+  // registered as the pending manual compaction or waiting behind another
+  // compaction).  No compaction output was published on its behalf.
+  kCompactRangeCancelledQueued = 1,
+
+  // Cancellation took effect while a compaction chunk for this request was
+  // running.  The in-progress chunk was aborted at a cancellation checkpoint:
+  // its unpublished output files were deleted and no partial version was
+  // installed.  Chunks that had already committed remain published and the
+  // database stays consistent.
+  kCompactRangeCancelledRunning = 2,
+
+  // The compaction did not finish for a reason other than cancellation
+  // (for example a background IO error or the DB being closed).
+  kCompactRangeFailed = 3,
+
+  // Shorter aliases for the outcomes above.
+  kCompactRangeDone = kCompactRangeCompleted,
+  kCompactRangeQueuedCancelled = kCompactRangeCancelledQueued,
+  kCompactRangeCanceledQueued = kCompactRangeCancelledQueued,
+  kCompactRangeRunningCancelled = kCompactRangeCancelledRunning,
+  kCompactRangeCanceledRunning = kCompactRangeCancelledRunning,
+};
+
+// A thread-safe cancellation signal for a cancellable range compaction.
+//
+// Pass a pointer to one of these to DB::CompactRangeCancelable() and call
+// Cancel() from any thread (for example a timeout/watchdog thread) while the
+// compaction call is blocked in another thread.  Cancel() is idempotent and
+// never blocks.  The handle must remain alive until the compaction call
+// returns.  A CompactRangeCancellation may be reused for a later compaction
+// only after its previous compaction call has returned; create a fresh handle
+// for concurrent compaction calls.
+class LEVELDB_EXPORT CompactRangeCancellation {
+ public:
+  CompactRangeCancellation() = default;
+  CompactRangeCancellation(const CompactRangeCancellation&) = delete;
+  CompactRangeCancellation& operator=(const CompactRangeCancellation&) = delete;
+
+  // Request cancellation of the associated range compaction.
+  void Cancel() { cancel_.store(true, std::memory_order_release); }
+
+  // Returns true if Cancel() has been called.
+  bool IsCancelled() const {
+    return cancel_.load(std::memory_order_acquire);
+  }
+
+  // The underlying atomic flag used by the DB implementation.
+  std::atomic<bool>* cancel_flag() { return &cancel_; }
+
+ private:
+  std::atomic<bool> cancel_{false};
 };
 
 // A DB is a persistent ordered map from keys to values.
@@ -145,6 +208,61 @@ class LEVELDB_EXPORT DB {
   // Therefore the following call will compact the entire database:
   //    db->CompactRange(nullptr, nullptr);
   virtual void CompactRange(const Slice* begin, const Slice* end) = 0;
+
+  // Cancellable equivalent of CompactRange().  Behaves like CompactRange()
+  // when `cancel` is nullptr.  When `cancel` is non-null, the flag is polled
+  // at cancellation checkpoints (between levels/range chunks and while a
+  // compaction is scanning keys); setting *cancel to true from another
+  // thread requests cancellation.
+  //
+  // The return value distinguishes the three possible ways the call ended:
+  //   kCompactRangeCompleted          - the whole range was compacted;
+  //   kCompactRangeCancelledQueued    - withdrawn before work started;
+  //   kCompactRangeCancelledRunning   - an in-progress compaction was aborted.
+  // After cancellation takes effect, no further level/range chunk is started.
+  //
+  // Cancellation never destroys data visible through an existing snapshot:
+  // snapshots keep their versions and input files alive, an aborted chunk
+  // installs no version edit, and its unpublished output files are deleted.
+  // Any chunk that committed before cancellation remains part of the
+  // database and the file set stays consistent across reopen.
+  //
+  // The caller owns the atomic flag (and any thread that sets it); the flag
+  // must stay valid until this call returns.  Cancellation is a normal
+  // outcome, not a Status error.  kCompactRangeFailed is returned only for
+  // genuine failures (background IO error, shutdown, ...).
+  virtual CompactRangeResult CompactRangeCancelable(
+      const Slice* begin, const Slice* end, std::atomic<bool>* cancel) {
+    // Default implementation for DB subclasses that do not implement
+    // cancellation: fall back to the original blocking interface.
+    CompactRange(begin, end);
+    if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+      return kCompactRangeCancelledRunning;
+    }
+    return kCompactRangeCompleted;
+  }
+
+  // Convenience overload taking a CompactRangeCancellation handle.
+  virtual CompactRangeResult CompactRangeCancelable(
+      const Slice* begin, const Slice* end,
+      CompactRangeCancellation* cancellation) {
+    return CompactRangeCancelable(
+        begin, end,
+        cancellation != nullptr ? cancellation->cancel_flag() : nullptr);
+  }
+
+  // Alternate spelling of CompactRangeCancelable() for callers that prefer
+  // the "cancel" verb.  See CompactRangeCancelable() for semantics.
+  CompactRangeResult CancelCompactRange(const Slice* begin, const Slice* end,
+                                       std::atomic<bool>* cancel) {
+    return CompactRangeCancelable(begin, end, cancel);
+  }
+
+  CompactRangeResult CancelCompactRange(
+      const Slice* begin, const Slice* end,
+      CompactRangeCancellation* cancellation) {
+    return CompactRangeCancelable(begin, end, cancellation);
+  }
 };
 
 // Destroy the contents of the specified database.
